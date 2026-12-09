@@ -3,10 +3,10 @@ const express = require('express');
 const http = require('http');
 const { Server } = require('socket.io');
 const path = require('path');
-const geoip = require('geoip-lite');
 
 const app = express();
 const server = http.createServer(app);
+
 const io = new Server(server, {
   cors: { origin: "*" }
 });
@@ -15,21 +15,23 @@ app.use(express.static(path.join(__dirname, 'public')));
 
 let waiting = null;
 
-io.on('connection', (socket) => {
-  const country = socket.handshake.headers['cf-ipcountry'];
-
-  if (country && country !== 'IR') {
-    socket.emit('error', 'فقط از داخل ایران قابل دسترسی است');
-    socket.disconnect(true);
-    return;
+function removeFromQueue(socket) {
+  if (waiting === socket) {
+    waiting = null;
   }
+}
 
-  console.log('کاربر وصل شد');
+function disconnectPartner(socket) {
+  if (socket.partner) {
+    const partner = socket.partner;
+    socket.partner = null;
+    partner.partner = null;
+    partner.emit('partner-left');
+  }
+}
 
-  if (waiting === null) {
-    waiting = socket;
-    socket.emit('status', 'در حال پیدا کردن غریبه...');
-  } else {
+function matchUsers(socket) {
+  if (waiting && waiting.connected && waiting !== socket) {
     const partner = waiting;
     waiting = null;
 
@@ -38,44 +40,51 @@ io.on('connection', (socket) => {
 
     socket.emit('matched');
     partner.emit('matched');
+  } else {
+    waiting = socket;
+    socket.emit('status', 'در حال پیدا کردن غریبه...');
   }
+}
+
+io.on('connection', (socket) => {
+  let started = false;
+  let lastMessageAt = 0;
+
+  socket.on('start', () => {
+    if (started) return;
+
+    started = true;
+    matchUsers(socket);
+  });
 
   socket.on('message', (msg) => {
-    if (socket.partner) {
-      socket.partner.emit('message', msg);
-    }
+    if (!socket.partner) return;
+    if (typeof msg !== 'string') return;
+    if (msg.length > 1000 || !msg.trim()) return;
+
+    const now = Date.now();
+    if (now - lastMessageAt < 500) return;
+
+    lastMessageAt = now;
+    socket.partner.emit('message', msg.trim());
   });
 
   socket.on('next', () => {
-    if (socket.partner) {
-      socket.partner.emit('partner-left');
-      socket.partner.partner = null;
-    }
-    socket.partner = null;
+    removeFromQueue(socket);
+    disconnectPartner(socket);
 
-    if (waiting === null) {
-      waiting = socket;
-      socket.emit('status', 'در حال پیدا کردن نفر جدید...');
-    } else {
-      const partner = waiting;
-      waiting = null;
-      socket.partner = partner;
-      partner.partner = socket;
-      socket.emit('matched');
-      partner.emit('matched');
-    }
+    started = true;
+    matchUsers(socket);
   });
 
   socket.on('disconnect', () => {
-    if (waiting === socket) waiting = null;
-    if (socket.partner) {
-      socket.partner.emit('partner-left');
-      socket.partner.partner = null;
-    }
+    removeFromQueue(socket);
+    disconnectPartner(socket);
   });
 });
 
 const PORT = process.env.PORT || 3000;
+
 server.listen(PORT, () => {
-  console.log('سرور روی پورت', PORT, 'راه‌اندازی شد');
+  console.log('Kibeki server running on port', PORT);
 });
